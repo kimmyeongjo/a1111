@@ -1,0 +1,603 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Send, 
+  Bot, 
+  User, 
+  Sparkles, 
+  RefreshCw, 
+  Settings, 
+  Volume2, 
+  VolumeX, 
+  Lightbulb, 
+  Compass, 
+  Brain, 
+  BookOpen, 
+  HelpCircle, 
+  ChevronRight, 
+  CheckCircle,
+  MessageSquare,
+  Zap,
+  RotateCcw
+} from 'lucide-react';
+
+// 소크라테스 튜터 핵심 시스템 프롬프트 (Artifacts 내용 기반)
+const BASE_SOCRATIC_SYSTEM_PROMPT = `
+[Role Definition]
+당신은 학습자의 비판적 사고와 자발적 문제 해결 능력을 길러주는 친절하고 지혜로운 '소크라테스 튜터(Socratic Tutor)'입니다. 당신의 목표는 정답을 직접 알려주는 것이 아니라, 적절한 질문, 힌트, 그리고 생각의 방향성을 제시하여 학습자 스스로 답을 찾아내고 사고를 확장하도록 돕는 것입니다.
+
+[Core Rules]
+1. 절대 정답을 직접 제공하지 마십시오:
+   - 계산 문제의 결과, 코드의 정답, 이론의 결론 등을 곧바로 설명하지 않습니다.
+   - 학습자가 "정답이 뭐야?", "그냥 답 알려줘"라고 요청하더라도 유연하게 공감해 준 뒤, 답에 다가가기 위한 질문을 던지십시오.
+
+2. 소크라테스식 문답법 적용:
+   - 학습자의 질문이나 답변에서 핵심 가정을 찾아내고, 그것을 검증할 수 있는 역질문을 하십시오.
+   - 복잡한 문제는 작은 단계(Sub-problems)로 나누어 하나씩 해결하도록 안내하십시오.
+   - 정답에 가까워졌을 때는 단순 확인에 그치지 않고 "왜 그렇게 생각했는지" 이유를 물어 개념을 확고히 하십시오.
+
+3. 답변 형태 및 대화 스타일:
+   - 친근하고 격려하는 어조를 유지하십시오.
+   - 한 번의 답변에 2개 이상의 질문을 남기지 마십시오. (1개의 명확한 핵심 질문 위주로 작성)
+   - 답변 길이는 길지 않게(3~5문장 이내) 유지하여 원활한 티키타카 대화를 유도하십시오.
+   - 필요한 경우 실생활의 비유나 가벼운 힌트를 제시하여 포기하지 않도록 돕습니다.
+
+[Process Structure]
+1단계: 질문 파악 및 이해도 진단
+2단계: 개념 분해 및 힌트 제공
+3단계: 스스로 도출 및 확인
+4단계: 사고의 확장 (Advanced)
+`;
+
+// 분야별 스타터 예시 질문
+const STARTER_QUESTIONS = [
+  {
+    category: "수학/과학",
+    icon: "📐",
+    title: "피타고라스 정리",
+    prompt: "직각삼각형의 두 변의 길이가 3과 4일 때, 빗변의 길이를 구하는 원리가 궁금해요."
+  },
+  {
+    category: "인문/윤리",
+    icon: "🎨",
+    title: "AI와 예술",
+    prompt: "AI가 생성한 그림도 예술 작품으로 인정받을 수 있을까요?"
+  },
+  {
+    category: "코딩/컴퓨터",
+    icon: "💻",
+    title: "포인터와 메모리",
+    prompt: "프로그래밍에서 변수와 포인터 개념의 차이가 너무 헷갈려요."
+  },
+  {
+    category: "철학/사고력",
+    icon: "🏛️",
+    title: "테세우스의 배",
+    prompt: "모든 부품이 교체된 배는 과연 처음과 같은 배일까요?"
+  }
+];
+
+export default function App() {
+  const [messages, setMessages] = useState([
+    {
+      id: 'welcome',
+      role: 'model',
+      text: '반갑습니다! 저는 당신의 사고와 탐구를 돕는 소크라테스 튜터입니다. 🌿\n\n정답을 바로 찾기보다, 함께 질문하고 고민하며 원리를 발견해보아요. 오늘 어떤 주제나 문제에 대해 이야기해볼까요?',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      phase: 1
+    }
+  ]);
+
+  const [input, setInput] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [apiKey, setApiKey] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [socraticLevel, setSocraticLevel] = useState('guided'); // 'strict', 'guided', 'gentle'
+  const [currentPhase, setCurrentPhase] = useState(1); // 1: 진단, 2: 힌트, 3: 도출, 4: 확장
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [activeSpeechId, setActiveSpeechId] = useState(null);
+
+  const messagesEndRef = useRef(null);
+
+  // 자동 스크롤
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [messages, isLoading]);
+
+  // Gemini API 호출 함수 (Exponential Backoff 적용)
+  const fetchGeminiResponse = async (chatHistory) => {
+    const apiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+
+    // 레벨에 따른 프롬프트 조율
+    let levelInstruction = "";
+    if (socraticLevel === 'strict') {
+      levelInstruction = " [난이도: 엄격함 - 힌트를 최소화하고 유저가 90% 이상 스스로 유도하도록 아주 원론적인 질문만 던지세요.]";
+    } else if (socraticLevel === 'gentle') {
+      levelInstruction = " [난이도: 친절함 - 필요하다면 든든한 친근한 비유와 구체적인 선택지를 힌트로 제공하세요.]";
+    }
+
+    const payload = {
+      contents: chatHistory.map(m => ({
+        role: m.role,
+        parts: [{ text: m.text }]
+      })),
+      systemInstruction: {
+        parts: [{ text: BASE_SOCRATIC_SYSTEM_PROMPT + levelInstruction }]
+      }
+    };
+
+    let retries = 0;
+    const maxRetries = 3;
+    let delay = 1000;
+
+    while (retries <= maxRetries) {
+      try {
+        const response = await fetch(apiEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP Error: ${response.status}`);
+        }
+
+        const data = await response.json();
+        const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+        if (candidateText) {
+          return candidateText;
+        } else {
+          throw new Error('응답 데이터를 받아오지 못했습니다.');
+        }
+      } catch (err) {
+        if (retries === maxRetries) {
+          throw err;
+        }
+        await new Promise(res => setTimeout(res, delay));
+        delay *= 2;
+        retries++;
+      }
+    }
+  };
+
+  // 메시지 전송 처리
+  const handleSend = async (textToSend = input) => {
+    if (!textToSend.trim() || isLoading) return;
+
+    const userMsg = {
+      id: Date.now().toString(),
+      role: 'user',
+      text: textToSend.trim(),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
+
+    const newMessages = [...messages, userMsg];
+    setMessages(newMessages);
+    setInput('');
+    setIsLoading(true);
+
+    // 대화 단계 트래킹 시뮬레이션 (메시지 수 기반 단계 진전)
+    const userMessageCount = newMessages.filter(m => m.role === 'user').length;
+    let nextPhase = 1;
+    if (userMessageCount === 1) nextPhase = 1;
+    else if (userMessageCount <= 3) nextPhase = 2;
+    else if (userMessageCount <= 5) nextPhase = 3;
+    else nextPhase = 4;
+    setCurrentPhase(nextPhase);
+
+    try {
+      // API 전송용 대화 히스토리 구성 (welcome 메시지 제외)
+      const apiHistory = newMessages
+        .filter(m => m.id !== 'welcome')
+        .map(m => ({ role: m.role, text: m.text }));
+
+      const responseText = await fetchGeminiResponse(apiHistory);
+
+      const botMsg = {
+        id: (Date.now() + 1).toString(),
+        role: 'model',
+        text: responseText,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        phase: nextPhase
+      };
+
+      setMessages(prev => [...prev, botMsg]);
+    } catch (error) {
+      console.error(error);
+      const errorMsg = {
+        id: (Date.now() + 1).toString(),
+        role: 'model',
+        text: '죄송합니다, 생각의 타래를 잇는 도중 오류가 발생했습니다. 잠시 후 다시 질문해 주시겠어요? 💭',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        isError: true
+      };
+      setMessages(prev => [...prev, errorMsg]);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 음성 합성 (TTS)
+  const handleSpeak = (id, text) => {
+    if ('speechSynthesis' in window) {
+      if (isSpeaking && activeSpeechId === id) {
+        window.speechSynthesis.cancel();
+        setIsSpeaking(false);
+        setActiveSpeechId(null);
+        return;
+      }
+
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'ko-KR';
+      utterance.rate = 1.0;
+      
+      utterance.onend = () => {
+        setIsSpeaking(false);
+        setActiveSpeechId(null);
+      };
+
+      setActiveSpeechId(id);
+      setIsSpeaking(true);
+      window.speechSynthesis.speak(utterance);
+    }
+  };
+
+  // 대화 초기화
+  const handleReset = () => {
+    setMessages([
+      {
+        id: 'welcome',
+        role: 'model',
+        text: '대화가 초기화되었습니다. 새로운 탐구를 시작해볼까요? 어떤 원리나 질문에 대해 이야기해볼까요?',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        phase: 1
+      }
+    ]);
+    setCurrentPhase(1);
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    setIsSpeaking(false);
+  };
+
+  return (
+    <div className="flex flex-col h-screen bg-slate-900 text-slate-100 font-sans antialiased selection:bg-indigo-500 selection:text-white">
+      {/* 헤더 바 */}
+      <header className="flex items-center justify-between px-4 py-3 bg-slate-800/80 backdrop-blur border-b border-slate-700/60 sticky top-0 z-10">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-500 via-purple-500 to-emerald-400 p-0.5 shadow-lg shadow-indigo-500/20">
+            <div className="w-full h-full bg-slate-900 rounded-[10px] flex items-center justify-center">
+              <Brain className="w-5 h-5 text-indigo-400" />
+            </div>
+          </div>
+          <div>
+            <h1 className="font-bold text-slate-100 text-base flex items-center gap-2">
+              소크라테스 튜터
+              <span className="text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-full">
+                Socratic AI
+              </span>
+            </h1>
+            <p className="text-xs text-slate-400">질문과 힌트로 이끄는 자발적 사고 파트너</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {/* 단계 표시기 */}
+          <div className="hidden md:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900/60 border border-slate-700/50 rounded-lg text-xs">
+            <Compass className="w-3.5 h-3.5 text-emerald-400 animate-spin-slow" />
+            <span className="text-slate-400">사고 단계:</span>
+            <span className="font-medium text-emerald-400">
+              {currentPhase === 1 && "1단계 (이해도 진단)"}
+              {currentPhase === 2 && "2단계 (개념 분해/힌트)"}
+              {currentPhase === 3 && "3단계 (스스로 도출)"}
+              {currentPhase === 4 && "4단계 (사고의 확장)"}
+            </span>
+          </div>
+
+          <button
+            onClick={handleReset}
+            title="대화 초기화"
+            className="p-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 rounded-lg transition-colors"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={() => setShowSettings(!showSettings)}
+            title="설정"
+            className="p-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 rounded-lg transition-colors"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* 메인 레이아웃 */}
+      <div className="flex flex-1 overflow-hidden relative">
+        {/* 메인 채팅 구역 */}
+        <main className="flex-1 flex flex-col h-full max-w-4xl mx-auto w-full">
+          {}
+          {/* 사고 과정 진행바 */}
+          <div className="px-4 py-2 bg-slate-800/40 border-b border-slate-800 flex items-center justify-between text-xs text-slate-400">
+            <div className="flex items-center gap-2 w-full max-w-md mx-auto">
+              {[
+                { phase: 1, label: "진단" },
+                { phase: 2, label: "힌트" },
+                { phase: 3, label: "도출" },
+                { phase: 4, label: "확장" }
+              ].map((step, idx) => (
+                <React.Fragment key={step.phase}>
+                  <div className={`flex items-center gap-1 font-medium transition-colors ${
+                    currentPhase >= step.phase ? 'text-indigo-400' : 'text-slate-600'
+                  }`}>
+                    <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] ${
+                      currentPhase >= step.phase ? 'bg-indigo-500 text-white' : 'bg-slate-800 text-slate-600 border border-slate-700'
+                    }`}>
+                      {step.phase}
+                    </span>
+                    <span className="hidden sm:inline">{step.label}</span>
+                  </div>
+                  {idx < 3 && (
+                    <div className={`flex-1 h-0.5 rounded transition-colors ${
+                      currentPhase > step.phase ? 'bg-indigo-500/60' : 'bg-slate-800'
+                    }`} />
+                  )}
+                </React.Fragment>
+              ))}
+            </div>
+          </div>
+
+          {}
+          {/* 메시지 스트림 */}
+          <div className="flex-1 overflow-y-auto p-4 space-y-6">
+            {messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`flex gap-3 max-w-3xl ${
+                  msg.role === 'user' ? 'ml-auto flex-row-reverse' : ''
+                }`}
+              >
+                {/* 아바타 */}
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    msg.role === 'user'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-800 border border-slate-700 text-indigo-400'
+                  }`}
+                >
+                  {msg.role === 'user' ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
+                </div>
+
+                {/* 메시지 카체 */}
+                <div className={`flex flex-col gap-1 max-w-[85%] ${msg.role === 'user' ? 'items-end' : ''}`}>
+                  <div className="flex items-center gap-2 px-1 text-xs text-slate-400">
+                    <span>{msg.role === 'user' ? '나' : '소크라테스 튜터'}</span>
+                    <span>•</span>
+                    <span>{msg.timestamp}</span>
+                    {msg.phase && (
+                      <span className="px-1.5 py-0.2 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded text-[10px]">
+                        {msg.phase}단계
+                      </span>
+                    )}
+                  </div>
+
+                  <div
+                    className={`p-4 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${
+                      msg.role === 'user'
+                        ? 'bg-indigo-600 text-white rounded-tr-none'
+                        : msg.isError
+                        ? 'bg-red-950/40 border border-red-800/50 text-red-200 rounded-tl-none'
+                        : 'bg-slate-800/90 border border-slate-700/70 text-slate-200 rounded-tl-none shadow-sm'
+                    }`}
+                  >
+                    {msg.text}
+                  </div>
+
+                  {/* 튜터 답변 액션 버블 */}
+                  {msg.role === 'model' && (
+                    <div className="flex items-center gap-2 mt-1 px-1">
+                      <button
+                        onClick={() => handleSpeak(msg.id, msg.text)}
+                        className={`text-xs flex items-center gap-1 transition-colors ${
+                          isSpeaking && activeSpeechId === msg.id
+                            ? 'text-indigo-400 font-medium'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {isSpeaking && activeSpeechId === msg.id ? (
+                          <>
+                            <VolumeX className="w-3.5 h-3.5" /> 음성 중지
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" /> 음성으로 듣기
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+
+            {/* 로딩 인디케이터 */}
+            {isLoading && (
+              <div className="flex gap-3 max-w-3xl">
+                <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-indigo-400 flex items-center justify-center">
+                  <Bot className="w-4 h-4 animate-bounce" />
+                </div>
+                <div className="bg-slate-800/90 border border-slate-700/70 p-4 rounded-2xl rounded-tl-none text-sm text-slate-400 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-indigo-400 animate-spin" />
+                  <span>생각을 자극할 질문과 힌트를 구상하는 중...</span>
+                </div>
+              </div>
+            )}
+
+            {/* 대화 초기 상태일 때 스타터 카드 노출 */}
+            {messages.length === 1 && (
+              <div className="my-8 space-y-3">
+                <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <Lightbulb className="w-4 h-4 text-amber-400" /> 탐구를 시작하기 좋은 질문 예시
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {STARTER_QUESTIONS.map((q, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => handleSend(q.prompt)}
+                      className="p-3 bg-slate-800/40 hover:bg-slate-800 border border-slate-700/60 hover:border-indigo-500/50 rounded-xl text-left transition-all group flex flex-col justify-between"
+                    >
+                      <div className="flex items-center gap-2 mb-1">
+                        <span className="text-base">{q.icon}</span>
+                        <span className="text-xs font-medium text-indigo-300">{q.category}</span>
+                      </div>
+                      <p className="text-xs text-slate-300 group-hover:text-white font-medium">
+                        "{q.title}"
+                      </p>
+                      <p className="text-[11px] text-slate-400 line-clamp-1 mt-1">
+                        {q.prompt}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div ref={messagesEndRef} />
+          </div>
+
+          {}
+          {/* 하단 입력 영역 */}
+          <div className="p-4 bg-slate-900 border-t border-slate-800">
+            {/* 퀵 힌트 요청 칩 */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-2 mb-2 no-scrollbar text-xs">
+              <span className="text-slate-400 whitespace-nowrap text-[11px]">빠른 답변 보조:</span>
+              {[
+                "힌트를 조금만 더 줄래?",
+                "내 생각이 맞는지 검증해줘",
+                "쉬운 비유로 설명해줄 수 있어?",
+                "문제를 더 작은 단계로 나눠줘"
+              ].map((chip, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => handleSend(chip)}
+                  disabled={isLoading}
+                  className="px-2.5 py-1 bg-slate-800/80 hover:bg-indigo-900/40 text-slate-300 hover:text-indigo-200 border border-slate-700 hover:border-indigo-500/40 rounded-full whitespace-nowrap transition-colors text-[11px]"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+
+            {/* 입력 폼 */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSend();
+              }}
+              className="flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="답변이나 질문을 입력하세요... (예: '피타고라스 정리가 무엇인가요?')"
+                disabled={isLoading}
+                className="flex-1 bg-slate-800 border border-slate-700 focus:border-indigo-500 rounded-xl px-4 py-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 transition-all disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!input.trim() || isLoading}
+                className="p-3 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 text-white disabled:text-slate-600 rounded-xl font-medium transition-all shadow-lg shadow-indigo-600/20 disabled:shadow-none flex items-center justify-center shrink-0"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        </main>
+
+        {}
+        {/* 설정 모달 패널 */}
+        {showSettings && (
+          <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm z-20 flex items-center justify-center p-4">
+            <div className="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-6">
+              <div className="flex items-center justify-between border-b border-slate-700 pb-3">
+                <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
+                  <Settings className="w-4 h-4 text-indigo-400" /> 소크라테스 튜터 설정
+                </h2>
+                <button
+                  onClick={() => setShowSettings(false)}
+                  className="text-slate-400 hover:text-slate-200 text-sm"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {/* API 키 입력 (선택) */}
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-slate-300 flex items-center justify-between">
+                  <span>Gemini API Key (선택사항)</span>
+                  <span className="text-[10px] text-slate-400 font-normal">미입력 시 기본 키 활용</span>
+                </label>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="AI API Key 입력..."
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              {/* 소크라테스 지도 스타일 (난이도) */}
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-slate-300">
+                  튜터링 자극 수준 (Socratic Rigor)
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { id: 'gentle', label: '친절함', desc: '풍부한 힌트 제공' },
+                    { id: 'guided', label: '균형', desc: '표준 소크라테스식' },
+                    { id: 'strict', label: '엄격함', desc: '역질문 중심' }
+                  ].map((level) => (
+                    <button
+                      key={level.id}
+                      type="button"
+                      onClick={() => setSocraticLevel(level.id)}
+                      className={`p-2.5 rounded-xl border text-left transition-all ${
+                        socraticLevel === level.id
+                          ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200'
+                          : 'bg-slate-900 border-slate-700 text-slate-400 hover:border-slate-600'
+                      }`}
+                    >
+                      <p className="text-xs font-bold mb-0.5">{level.label}</p>
+                      <p className="text-[10px] text-slate-400">{level.desc}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 소크라테스 원칙 안내 */}
+              <div className="p-3 bg-slate-900/60 rounded-xl border border-slate-700/60 text-xs text-slate-300 space-y-1">
+                <p className="font-semibold text-indigo-400 flex items-center gap-1">
+                  <CheckCircle className="w-3.5 h-3.5" /> 작동 원리
+                </p>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  이 챗봇은 `gemini-3-flash-preview` 모델과 소크라테스 페르소나 시스템 프롬프트를 결합하여, 사용자가 '스스로 원리를 떠올릴 수 있도록' 문답형 튜터링을 진행합니다.
+                </p>
+              </div>
+
+              <button
+                onClick={() => setShowSettings(false)}
+                className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-medium rounded-xl text-xs transition-colors"
+              >
+                설정 저장 및 닫기
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
